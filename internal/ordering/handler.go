@@ -6,9 +6,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
-	"time"
 
-	amqp "github.com/rabbitmq/amqp091-go"
 	"github.com/shopspring/decimal"
 	"github.com/system-design/go-transactional-outbox/internal/platform/mq"
 	"github.com/system-design/go-transactional-outbox/internal/platform/scalar"
@@ -16,13 +14,6 @@ import (
 
 //go:embed openapi.yaml
 var openAPISpec []byte
-
-type orderPlacedEvent struct {
-	OrderID   int64     `json:"order_id"`
-	ProductID int64     `json:"product_id"`
-	Quantity  int       `json:"quantity"`
-	PlacedAt  time.Time `json:"placed_at"`
-}
 
 type placeOrderRequest struct {
 	CustomerName string          `json:"customer_name"`
@@ -81,40 +72,7 @@ func (h *Handler) place(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := h.publishOrderPlaced(r, o); err != nil {
-		slog.Error("publish order_placed failed after db commit", "order_id", o.ID, "err", err)
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "order saved, but failed to publish event"})
-		return
-	}
-
 	writeJSON(w, http.StatusCreated, o)
-}
-
-func (h *Handler) publishOrderPlaced(r *http.Request, o *Order) error {
-	ch, err := h.mq.Channel()
-	if err != nil {
-		return err
-	}
-	defer ch.Close()
-
-	if _, err := ch.QueueDeclare("order-placed", true, false, false, false, nil); err != nil {
-		return err
-	}
-
-	body, err := json.Marshal(orderPlacedEvent{
-		OrderID:   o.ID,
-		ProductID: o.ProductID,
-		Quantity:  o.Quantity,
-		PlacedAt:  o.CreatedAt,
-	})
-	if err != nil {
-		return err
-	}
-
-	return ch.PublishWithContext(r.Context(), "", "order-placed", false, false, amqp.Publishing{
-		ContentType: "application/json",
-		Body:        body,
-	})
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

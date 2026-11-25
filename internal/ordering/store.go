@@ -3,8 +3,11 @@ package ordering
 import (
 	"context"
 	"embed"
+	"encoding/json"
 	"fmt"
+	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/shopspring/decimal"
 	"github.com/system-design/go-transactional-outbox/internal/platform/db"
@@ -55,7 +58,13 @@ func (s *Store) List(ctx context.Context) ([]Order, error) {
 }
 
 func (s *Store) Create(ctx context.Context, o *Order) error {
-	err := s.pool.QueryRow(ctx, `
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin transaction: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	err = tx.QueryRow(ctx, `
 		INSERT INTO ordering.orders (customer_name, product_id, quantity, unit_price, total_amount, status, created_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7)
 		RETURNING id
@@ -63,5 +72,28 @@ func (s *Store) Create(ctx context.Context, o *Order) error {
 	if err != nil {
 		return fmt.Errorf("insert order: %w", err)
 	}
-	return nil
+
+	msgID, err := uuid.NewV7()
+	if err != nil {
+		return fmt.Errorf("new outbox id: %w", err)
+	}
+
+	body, err := json.Marshal(OrderPlacedEvent{
+		OrderID:   o.ID,
+		ProductID: o.ProductID,
+		Quantity:  o.Quantity,
+		PlacedAt:  o.CreatedAt,
+	})
+	if err != nil {
+		return fmt.Errorf("marshal order_placed: %w", err)
+	}
+
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO ordering.outbox_messages (id, type, payload, occurred_at)
+		VALUES ($1, $2, $3, $4)
+	`, msgID, "order_placed", body, time.Now().UTC()); err != nil {
+		return fmt.Errorf("insert outbox message: %w", err)
+	}
+
+	return tx.Commit(ctx)
 }

@@ -19,7 +19,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	port := env("PORT", "8080")
+	port := env("PORT", "8081")
 	dsn := env("DATABASE_URL", "postgres://postgres:postgres@localhost:5432/inventorydb?sslmode=disable")
 	rabbitURL := env("RABBITMQ_URL", "amqp://guest:guest@localhost:5672/")
 
