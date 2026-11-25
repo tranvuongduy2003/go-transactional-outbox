@@ -1,0 +1,81 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/system-design/go-transactional-outbox/internal/ordering"
+	"github.com/system-design/go-transactional-outbox/internal/platform/db"
+	"github.com/system-design/go-transactional-outbox/internal/platform/mq"
+)
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	port := env("PORT", "8080")
+	dsn := env("DATABASE_URL", "postgres://postgres:postgres@localhost:5432/orderingdb?sslmode=disable")
+	rabbitURL := env("RABBITMQ_URL", "amqp://guest:guest@localhost:5672/")
+
+	pool, err := db.Connect(ctx, dsn)
+	if err != nil {
+		slog.Error("postgres connect failed", "err", err)
+		os.Exit(1)
+	}
+	defer pool.Close()
+
+	store := ordering.NewStore(pool)
+	if err := store.Migrate(ctx); err != nil {
+		slog.Error("migration failed", "err", err)
+		os.Exit(1)
+	}
+
+	mqClient, err := mq.New(rabbitURL)
+	if err != nil {
+		slog.Warn("rabbitmq unavailable at startup; will dial on demand", "err", err)
+	}
+	defer func() { _ = mqClient.Close() }()
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		if err := pool.Ping(r.Context()); err != nil {
+			http.Error(w, "db unhealthy", http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	})
+	ordering.NewHandler(store, mqClient).RegisterRoutes(mux)
+
+	srv := &http.Server{
+		Addr:              ":" + port,
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+
+	go func() {
+		<-ctx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutdownCtx)
+	}()
+
+	slog.Info("ordering-api listening", "addr", srv.Addr)
+	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		slog.Error("server failed", "err", err)
+		os.Exit(1)
+	}
+}
+
+func env(key, fallback string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return fallback
+}

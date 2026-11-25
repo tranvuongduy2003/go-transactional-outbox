@@ -1,0 +1,9 @@
+.git
+.idea
+.vscode
+bin
+docs
+README.md
+*.md
+*.out
+*.test
