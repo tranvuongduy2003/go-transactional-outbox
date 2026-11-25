@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -53,6 +54,14 @@ func main() {
 	})
 	ordering.NewHandler(store, mqClient).RegisterRoutes(mux)
 
+	var wg sync.WaitGroup
+	relay := ordering.NewRelay(pool, mqClient)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		relay.Run(ctx)
+	}()
+
 	srv := &http.Server{
 		Addr:              ":" + port,
 		Handler:           mux,
@@ -71,6 +80,7 @@ func main() {
 		slog.Error("server failed", "err", err)
 		os.Exit(1)
 	}
+	wg.Wait()
 }
 
 func env(key, fallback string) string {
