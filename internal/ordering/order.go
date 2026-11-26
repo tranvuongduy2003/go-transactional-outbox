@@ -9,7 +9,11 @@ import (
 	"github.com/shopspring/decimal"
 )
 
-var ErrInvalidInput = errors.New("invalid input")
+var (
+	ErrInvalidInput          = errors.New("invalid input")
+	ErrNotFound              = errors.New("order not found")
+	ErrOrderAlreadyCancelled = errors.New("order already cancelled")
+)
 
 type Order struct {
 	ID           int64           `json:"id"`
@@ -19,7 +23,9 @@ type Order struct {
 	UnitPrice    decimal.Decimal `json:"unit_price"`
 	TotalAmount  decimal.Decimal `json:"total_amount"`
 	Status       string          `json:"status"`
+	Version      int64           `json:"version"`
 	CreatedAt    time.Time       `json:"created_at"`
+	UpdatedAt    *time.Time      `json:"updated_at,omitempty"`
 }
 
 func NewOrder(customerName string, productID int64, quantity int, unitPrice decimal.Decimal) (*Order, error) {
@@ -45,6 +51,19 @@ func NewOrder(customerName string, productID int64, quantity int, unitPrice deci
 		UnitPrice:    price,
 		TotalAmount:  price.Mul(decimal.NewFromInt(int64(quantity))).Round(2),
 		Status:       "Pending",
+		Version:      1,
 		CreatedAt:    time.Now().UTC(),
 	}, nil
+}
+
+// Cancel transitions the order to Cancelled and increments its aggregate version.
+func (o *Order) Cancel() error {
+	if o.Status == "Cancelled" {
+		return ErrOrderAlreadyCancelled
+	}
+	now := time.Now().UTC()
+	o.Status = "Cancelled"
+	o.Version++
+	o.UpdatedAt = &now
+	return nil
 }

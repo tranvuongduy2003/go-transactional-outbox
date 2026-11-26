@@ -58,7 +58,7 @@ func (r *Relay) processBatch(ctx context.Context) error {
 		WHERE processed_at IS NULL
 			AND failed_at IS NULL
 			AND (next_attempt_at IS NULL OR next_attempt_at <= now())
-		ORDER BY occurred_at
+		ORDER BY occurred_at, id
 		LIMIT 20
 		FOR UPDATE SKIP LOCKED;
 	`)

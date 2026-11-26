@@ -19,8 +19,17 @@ type OutboxMessage struct {
 }
 
 type OrderPlacedEvent struct {
-	OrderID   int64     `json:"order_id"`
-	ProductID int64     `json:"product_id"`
-	Quantity  int       `json:"quantity"`
-	PlacedAt  time.Time `json:"placed_at"`
+	OrderID          int64     `json:"order_id"`
+	ProductID        int64     `json:"product_id"`
+	Quantity         int       `json:"quantity"`
+	AggregateVersion int64     `json:"aggregate_version"`
+	PlacedAt         time.Time `json:"placed_at"`
+}
+
+type OrderCancelledEvent struct {
+	OrderID          int64     `json:"order_id"`
+	ProductID        int64     `json:"product_id"`
+	Quantity         int       `json:"quantity"`
+	AggregateVersion int64     `json:"aggregate_version"`
+	CancelledAt      time.Time `json:"cancelled_at"`
 }

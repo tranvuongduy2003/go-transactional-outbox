@@ -39,3 +39,18 @@ func (p *Product) Reserve(qty int) error {
 	p.UpdatedAt = &now
 	return nil
 }
+
+// Release returns reserved stock back to available stock when an order is cancelled.
+func (p *Product) Release(qty int) error {
+	if qty <= 0 {
+		return fmt.Errorf("%w: quantity must be greater than 0", ErrInvalidInput)
+	}
+	if qty > p.ReservedQuantity {
+		return fmt.Errorf("%w: %s release %d, reserved %d", ErrInsufficientStock, p.SKU, qty, p.ReservedQuantity)
+	}
+	p.ReservedQuantity -= qty
+	p.AvailableQuantity += qty
+	now := time.Now().UTC()
+	p.UpdatedAt = &now
+	return nil
+}

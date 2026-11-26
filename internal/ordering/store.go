@@ -4,10 +4,12 @@ import (
 	"context"
 	"embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/shopspring/decimal"
 	"github.com/system-design/go-transactional-outbox/internal/platform/db"
@@ -30,7 +32,7 @@ func (s *Store) Migrate(ctx context.Context) error {
 
 func (s *Store) List(ctx context.Context) ([]Order, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, customer_name, product_id, quantity, unit_price::text, total_amount::text, status, created_at
+		SELECT id, customer_name, product_id, quantity, unit_price::text, total_amount::text, status, version, created_at, updated_at
 		FROM ordering.orders
 		ORDER BY created_at DESC
 	`)
@@ -41,18 +43,11 @@ func (s *Store) List(ctx context.Context) ([]Order, error) {
 
 	orders := make([]Order, 0)
 	for rows.Next() {
-		var o Order
-		var unitPriceStr, totalStr string
-		if err := rows.Scan(&o.ID, &o.CustomerName, &o.ProductID, &o.Quantity, &unitPriceStr, &totalStr, &o.Status, &o.CreatedAt); err != nil {
+		o, err := scanOrder(rows)
+		if err != nil {
 			return nil, err
 		}
-		if o.UnitPrice, err = decimal.NewFromString(unitPriceStr); err != nil {
-			return nil, err
-		}
-		if o.TotalAmount, err = decimal.NewFromString(totalStr); err != nil {
-			return nil, err
-		}
-		orders = append(orders, o)
+		orders = append(orders, *o)
 	}
 	return orders, rows.Err()
 }
@@ -65,35 +60,120 @@ func (s *Store) Create(ctx context.Context, o *Order) error {
 	defer tx.Rollback(ctx)
 
 	err = tx.QueryRow(ctx, `
-		INSERT INTO ordering.orders (customer_name, product_id, quantity, unit_price, total_amount, status, created_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7)
+		INSERT INTO ordering.orders (customer_name, product_id, quantity, unit_price, total_amount, status, version, created_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 		RETURNING id
-	`, o.CustomerName, o.ProductID, o.Quantity, o.UnitPrice.StringFixed(2), o.TotalAmount.StringFixed(2), o.Status, o.CreatedAt).Scan(&o.ID)
+	`, o.CustomerName, o.ProductID, o.Quantity, o.UnitPrice.StringFixed(2), o.TotalAmount.StringFixed(2), o.Status, o.Version, o.CreatedAt).Scan(&o.ID)
 	if err != nil {
 		return fmt.Errorf("insert order: %w", err)
 	}
 
+	if err := insertOutboxEvent(ctx, tx, "order.placed", OrderPlacedEvent{
+		OrderID:          o.ID,
+		ProductID:        o.ProductID,
+		Quantity:         o.Quantity,
+		AggregateVersion: o.Version,
+		PlacedAt:         o.CreatedAt,
+	}); err != nil {
+		return err
+	}
+
+	return tx.Commit(ctx)
+}
+
+// Cancel transitions an order to Cancelled and writes an order.cancelled outbox event atomically.
+func (s *Store) Cancel(ctx context.Context, orderID int64) (*Order, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("begin transaction: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	o, err := scanOrder(tx.QueryRow(ctx, `
+		SELECT id, customer_name, product_id, quantity, unit_price::text, total_amount::text, status, version, created_at, updated_at
+		FROM ordering.orders
+		WHERE id = $1
+		FOR UPDATE
+	`, orderID))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get order %d: %w", orderID, err)
+	}
+
+	if err := o.Cancel(); err != nil {
+		return nil, err
+	}
+
+	if _, err := tx.Exec(ctx, `
+		UPDATE ordering.orders
+		SET status = $2, version = $3, updated_at = $4
+		WHERE id = $1
+	`, o.ID, o.Status, o.Version, o.UpdatedAt); err != nil {
+		return nil, fmt.Errorf("update order %d: %w", o.ID, err)
+	}
+
+	if err := insertOutboxEvent(ctx, tx, "order.cancelled", OrderCancelledEvent{
+		OrderID:          o.ID,
+		ProductID:        o.ProductID,
+		Quantity:         o.Quantity,
+		AggregateVersion: o.Version,
+		CancelledAt:      *o.UpdatedAt,
+	}); err != nil {
+		return nil, err
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return o, nil
+}
+
+func insertOutboxEvent(ctx context.Context, tx pgx.Tx, eventType string, evt any) error {
 	msgID, err := uuid.NewV7()
 	if err != nil {
 		return fmt.Errorf("new outbox id: %w", err)
 	}
-
-	body, err := json.Marshal(OrderPlacedEvent{
-		OrderID:   o.ID,
-		ProductID: o.ProductID,
-		Quantity:  o.Quantity,
-		PlacedAt:  o.CreatedAt,
-	})
+	body, err := json.Marshal(evt)
 	if err != nil {
-		return fmt.Errorf("marshal order_placed: %w", err)
+		return fmt.Errorf("marshal %s: %w", eventType, err)
 	}
-
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO ordering.outbox_messages (id, type, payload, occurred_at)
 		VALUES ($1, $2, $3, $4)
-	`, msgID, "order.placed", body, time.Now().UTC()); err != nil {
+	`, msgID, eventType, body, time.Now().UTC()); err != nil {
 		return fmt.Errorf("insert outbox message: %w", err)
 	}
+	return nil
+}
 
-	return tx.Commit(ctx)
+func scanOrder(row pgx.Row) (*Order, error) {
+	var (
+		o            Order
+		unitPriceStr string
+		totalStr     string
+	)
+	if err := row.Scan(
+		&o.ID,
+		&o.CustomerName,
+		&o.ProductID,
+		&o.Quantity,
+		&unitPriceStr,
+		&totalStr,
+		&o.Status,
+		&o.Version,
+		&o.CreatedAt,
+		&o.UpdatedAt,
+	); err != nil {
+		return nil, err
+	}
+	var err error
+	if o.UnitPrice, err = decimal.NewFromString(unitPriceStr); err != nil {
+		return nil, err
+	}
+	if o.TotalAmount, err = decimal.NewFromString(totalStr); err != nil {
+		return nil, err
+	}
+	return &o, nil
 }

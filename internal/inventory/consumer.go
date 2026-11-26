@@ -15,15 +15,25 @@ import (
 const (
 	exchangeName = "ordering.events"
 	queueName    = "inventory.order-placed"
-	routingKey   = "order.placed"
 	consumerName = "inventory-consumer"
 )
 
-type orderPlacedEvent struct {
-	OrderID   int64     `json:"order_id"`
-	ProductID int64     `json:"product_id"`
-	Quantity  int       `json:"quantity"`
-	PlacedAt  time.Time `json:"placed_at"`
+var routingKeys = []string{"order.placed", "order.cancelled"}
+
+type OrderPlacedEvent struct {
+	OrderID          int64     `json:"order_id"`
+	ProductID        int64     `json:"product_id"`
+	Quantity         int       `json:"quantity"`
+	AggregateVersion int64     `json:"aggregate_version"`
+	PlacedAt         time.Time `json:"placed_at"`
+}
+
+type OrderCancelledEvent struct {
+	OrderID          int64     `json:"order_id"`
+	ProductID        int64     `json:"product_id"`
+	Quantity         int       `json:"quantity"`
+	AggregateVersion int64     `json:"aggregate_version"`
+	CancelledAt      time.Time `json:"cancelled_at"`
 }
 
 type Consumer struct {
@@ -72,9 +82,10 @@ func (c *Consumer) consume(ctx context.Context) error {
 		return err
 	}
 
-	err = ch.QueueBind(queueName, routingKey, exchangeName, false, nil)
-	if err != nil {
-		return err
+	for _, key := range routingKeys {
+		if err := ch.QueueBind(queueName, key, exchangeName, false, nil); err != nil {
+			return err
+		}
 	}
 
 	deliveries, err := ch.Consume(queueName, consumerName, false, false, false, false, nil)
@@ -104,31 +115,57 @@ func (c *Consumer) handle(ctx context.Context, d amqp.Delivery) {
 		return
 	}
 
-	var evt orderPlacedEvent
-	if err := json.Unmarshal(d.Body, &evt); err != nil {
-		slog.Warn("invalid order_placed payload", "err", err)
-		_ = d.Ack(false)
-		return
+	eventType := d.RoutingKey
+	if eventType == "" {
+		eventType = d.Type
 	}
 
-	dup, err := c.store.Reserve(ctx, msgID, consumerName, evt.ProductID, evt.Quantity)
+	switch eventType {
+	case "order.placed":
+		var evt OrderPlacedEvent
+		if err := json.Unmarshal(d.Body, &evt); err != nil {
+			slog.Warn("invalid order.placed payload", "message_id", msgID, "err", err)
+			_ = d.Ack(false)
+			return
+		}
+		res, err := c.store.HandleOrderPlaced(ctx, msgID, consumerName, evt)
+		c.finishDelivery(d, msgID, evt.OrderID, eventType, res, err)
+	case "order.cancelled":
+		var evt OrderCancelledEvent
+		if err := json.Unmarshal(d.Body, &evt); err != nil {
+			slog.Warn("invalid order.cancelled payload", "message_id", msgID, "err", err)
+			_ = d.Ack(false)
+			return
+		}
+		res, err := c.store.HandleOrderCancelled(ctx, msgID, consumerName, evt)
+		c.finishDelivery(d, msgID, evt.OrderID, eventType, res, err)
+	default:
+		slog.Warn("unknown event type, ignoring", "message_id", msgID, "event_type", eventType)
+		_ = d.Ack(false)
+	}
+}
+
+func (c *Consumer) finishDelivery(d amqp.Delivery, msgID uuid.UUID, orderID int64, eventType string, res ProcessResult, err error) {
 	if err != nil {
 		if errors.Is(err, ErrInsufficientStock) || errors.Is(err, ErrNotFound) || errors.Is(err, ErrInvalidInput) {
-			slog.Warn("business rejection", "message_id", msgID, "order_id", evt.OrderID, "err", err)
+			slog.Warn("business rejection", "message_id", msgID, "order_id", orderID, "event_type", eventType, "err", err)
 			_ = d.Ack(false)
 			return
 		}
 
 		// ErrConflict hoặc lỗi DB tạm thời -> requeue để thử lại
-		slog.Error("transient failure, requeuing", "message_id", msgID, "order_id", evt.OrderID, "err", err)
+		slog.Error("transient failure, requeuing", "message_id", msgID, "order_id", orderID, "event_type", eventType, "err", err)
 		_ = d.Nack(false, true)
 		return
 	}
 
-	if dup {
-		slog.Info("duplicate message ignored", "message_id", msgID)
-	} else {
-		slog.Info("reserved stock for order", "message_id", msgID, "order_id", evt.OrderID, "product_id", evt.ProductID, "quantity", evt.Quantity)
+	switch {
+	case res.AlreadyProcessed:
+		slog.Info("duplicate message ignored", "message_id", msgID, "order_id", orderID, "event_type", eventType)
+	case res.IgnoredOutOfOrder:
+		slog.Info("out-of-order or stale event ignored", "message_id", msgID, "order_id", orderID, "event_type", eventType)
+	default:
+		slog.Info("processed order event", "message_id", msgID, "order_id", orderID, "event_type", eventType, "status", res.Status)
 	}
 	_ = d.Ack(false) // ack SAU khi commit DB
 }
