@@ -91,7 +91,7 @@ func (s *Store) Create(ctx context.Context, o *Order) error {
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO ordering.outbox_messages (id, type, payload, occurred_at)
 		VALUES ($1, $2, $3, $4)
-	`, msgID, "order_placed", body, time.Now().UTC()); err != nil {
+	`, msgID, "order.placed", body, time.Now().UTC()); err != nil {
 		return fmt.Errorf("insert outbox message: %w", err)
 	}
 
