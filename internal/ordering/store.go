@@ -19,11 +19,17 @@ import (
 var migrationsFS embed.FS
 
 type Store struct {
-	pool *pgxpool.Pool
+	pool     *pgxpool.Pool
+	onOutbox func()
 }
 
 func NewStore(pool *pgxpool.Pool) *Store {
 	return &Store{pool: pool}
+}
+
+// SetOutboxNotifier registers a callback invoked after an outbox transaction commits.
+func (s *Store) SetOutboxNotifier(fn func()) {
+	s.onOutbox = fn
 }
 
 func (s *Store) Migrate(ctx context.Context) error {
@@ -78,7 +84,11 @@ func (s *Store) Create(ctx context.Context, o *Order) error {
 		return err
 	}
 
-	return tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	s.notifyOutbox()
+	return nil
 }
 
 // Cancel transitions an order to Cancelled and writes an order.cancelled outbox event atomically.
@@ -127,7 +137,14 @@ func (s *Store) Cancel(ctx context.Context, orderID int64) (*Order, error) {
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
+	s.notifyOutbox()
 	return o, nil
+}
+
+func (s *Store) notifyOutbox() {
+	if s.onOutbox != nil {
+		s.onOutbox()
+	}
 }
 
 func insertOutboxEvent(ctx context.Context, tx pgx.Tx, eventType string, evt any) error {

@@ -43,6 +43,9 @@ func main() {
 	}
 	defer func() { _ = mqClient.Close() }()
 
+	relay := ordering.NewRelay(pool, mqClient)
+	store.SetOutboxNotifier(relay.Notify)
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		if err := pool.Ping(r.Context()); err != nil {
@@ -55,7 +58,6 @@ func main() {
 	ordering.NewHandler(store, mqClient).RegisterRoutes(mux)
 
 	var wg sync.WaitGroup
-	relay := ordering.NewRelay(pool, mqClient)
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
