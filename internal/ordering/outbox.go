@@ -7,11 +7,15 @@ import (
 )
 
 type OutboxMessage struct {
-	ID          uuid.UUID  `json:"id"`
-	Type        string     `json:"type"`
-	Payload     []byte     `json:"payload"`
-	OccurredAt  time.Time  `json:"occurred_at"`
-	ProcessedAt *time.Time `json:"processed_at,omitempty"`
+	ID            uuid.UUID  `json:"id"`
+	Type          string     `json:"type"`
+	Payload       []byte     `json:"payload"`
+	OccurredAt    time.Time  `json:"occurred_at"`
+	ProcessedAt   *time.Time `json:"processed_at,omitempty"`
+	AttemptCount  int        `json:"attempt_count"`
+	LastError     *string    `json:"last_error,omitempty"`
+	NextAttemptAt *time.Time `json:"next_attempt_at,omitempty"`
+	FailedAt      *time.Time `json:"failed_at,omitempty"`
 }
 
 type OrderPlacedEvent struct {

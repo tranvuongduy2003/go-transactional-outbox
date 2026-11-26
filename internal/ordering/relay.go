@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"net"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -12,7 +14,11 @@ import (
 	"github.com/system-design/go-transactional-outbox/internal/platform/mq"
 )
 
-const exchangeName = "ordering.events"
+const (
+	exchangeName = "ordering.events"
+	maxAttempts  = 5
+	maxBackoff   = 5 * time.Minute
+)
 
 type Relay struct {
 	pool *pgxpool.Pool
@@ -40,12 +46,21 @@ func (r *Relay) Run(ctx context.Context) {
 }
 
 func (r *Relay) processBatch(ctx context.Context) error {
-	rows, err := r.pool.Query(ctx, `
-		SELECT id, type, payload, occurred_at
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+
+	rows, err := tx.Query(ctx, `
+		SELECT id, type, payload, occurred_at, attempt_count
 		FROM ordering.outbox_messages
 		WHERE processed_at IS NULL
+			AND failed_at IS NULL
+			AND (next_attempt_at IS NULL OR next_attempt_at <= now())
 		ORDER BY occurred_at
 		LIMIT 20
+		FOR UPDATE SKIP LOCKED;
 	`)
 	if err != nil {
 		return err
@@ -53,7 +68,7 @@ func (r *Relay) processBatch(ctx context.Context) error {
 	var batch []OutboxMessage
 	for rows.Next() {
 		var m OutboxMessage
-		if err := rows.Scan(&m.ID, &m.Type, &m.Payload, &m.OccurredAt); err != nil {
+		if err := rows.Scan(&m.ID, &m.Type, &m.Payload, &m.OccurredAt, &m.AttemptCount); err != nil {
 			rows.Close()
 			return err
 		}
@@ -79,12 +94,38 @@ func (r *Relay) processBatch(ctx context.Context) error {
 	returns := ch.NotifyReturn(make(chan amqp.Return, 1))
 
 	for _, msg := range batch {
-		err := publishConfirmed(ctx, ch, returns, msg)
-		if err != nil {
-			return err
+		if err := publishConfirmed(ctx, ch, returns, msg); err != nil {
+			// Nếu lỗi là do mất kết nối broker hoặc context bị hủy,
+			// dừng vòng lặp sớm thay vì tăng attempt_count của mọi message.
+			if ctx.Err() != nil || isBrokerConnectionError(err) {
+				return err
+			}
+
+			attempts := msg.AttemptCount + 1
+			if attempts >= maxAttempts {
+				slog.Error("outbox message moved to dead-letter", "message_id", msg.ID, "type", msg.Type, "attempts", attempts, "err", err)
+				if _, execErr := tx.Exec(ctx, `
+					UPDATE ordering.outbox_messages
+					SET attempt_count = $2, last_error = $3, failed_at = now()
+					WHERE id = $1
+				`, msg.ID, attempts, err.Error()); execErr != nil {
+					return execErr
+				}
+			} else {
+				backoff := min(time.Duration(1<<attempts)*time.Second, maxBackoff)
+				slog.Warn("outbox message publish failed, scheduling retry", "message_id", msg.ID, "type", msg.Type, "attempt", attempts, "backoff", backoff, "err", err)
+				if _, execErr := tx.Exec(ctx, `
+					UPDATE ordering.outbox_messages
+					SET attempt_count = $2, last_error = $3, next_attempt_at = now() + $4::interval
+					WHERE id = $1
+				`, msg.ID, attempts, err.Error(), backoff.String()); execErr != nil {
+					return execErr
+				}
+			}
+			continue
 		}
 
-		if _, err := r.pool.Exec(ctx,
+		if _, err := tx.Exec(ctx,
 			`UPDATE ordering.outbox_messages SET processed_at = now() WHERE id = $1`,
 			msg.ID,
 		); err != nil {
@@ -92,10 +133,16 @@ func (r *Relay) processBatch(ctx context.Context) error {
 		}
 	}
 
-	return nil
+	return tx.Commit(ctx)
 }
 
 func publishConfirmed(ctx context.Context, ch *amqp.Channel, returns <-chan amqp.Return, msg OutboxMessage) error {
+	// Xả return cũ (nếu có) trước khi publish message mới trên cùng channel.
+	select {
+	case <-returns:
+	default:
+	}
+
 	dc, err := ch.PublishWithDeferredConfirmWithContext(
 		ctx,
 		exchangeName,
@@ -130,4 +177,16 @@ func publishConfirmed(ctx context.Context, ch *amqp.Channel, returns <-chan amqp
 	default:
 		return nil
 	}
+}
+
+func isBrokerConnectionError(err error) bool {
+	if errors.Is(err, amqp.ErrClosed) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var amqpErr *amqp.Error
+	if errors.As(err, &amqpErr) {
+		return amqpErr.Code == amqp.ConnectionForced || amqpErr.Code == amqp.ChannelError
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr)
 }
