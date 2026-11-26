@@ -7,11 +7,17 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/google/uuid"
 	amqp "github.com/rabbitmq/amqp091-go"
 	"github.com/system-design/go-transactional-outbox/internal/platform/mq"
 )
 
-const queueName = "order-placed"
+const (
+	exchangeName = "ordering.events"
+	queueName    = "inventory.order-placed"
+	routingKey   = "order.placed"
+	consumerName = "inventory-consumer"
+)
 
 type orderPlacedEvent struct {
 	OrderID   int64     `json:"order_id"`
@@ -20,9 +26,6 @@ type orderPlacedEvent struct {
 	PlacedAt  time.Time `json:"placed_at"`
 }
 
-// Consumer listens for OrderPlaced events and reserves product stock.
-// TODO (Inbox pattern): record message_id in inventory.processed_messages inside the
-// same Postgres transaction as Product.Reserve to make consumption idempotent.
 type Consumer struct {
 	mq    *mq.Client
 	store *Store
@@ -55,11 +58,26 @@ func (c *Consumer) consume(ctx context.Context) error {
 	}
 	defer ch.Close()
 
+	err = ch.Qos(10, 0, false)
+	if err != nil {
+		return err
+	}
+
+	err = ch.ExchangeDeclare(exchangeName, "topic", true, false, false, false, nil)
+	if err != nil {
+		return err
+	}
+
 	if _, err := ch.QueueDeclare(queueName, true, false, false, false, nil); err != nil {
 		return err
 	}
 
-	deliveries, err := ch.Consume(queueName, "inventory-consumer", false, false, false, false, nil)
+	err = ch.QueueBind(queueName, routingKey, exchangeName, false, nil)
+	if err != nil {
+		return err
+	}
+
+	deliveries, err := ch.Consume(queueName, consumerName, false, false, false, false, nil)
 	if err != nil {
 		return err
 	}
@@ -79,32 +97,38 @@ func (c *Consumer) consume(ctx context.Context) error {
 }
 
 func (c *Consumer) handle(ctx context.Context, d amqp.Delivery) {
+	msgID, err := uuid.Parse(d.MessageId)
+	if err != nil {
+		slog.Warn("invalid message ID", "err", err)
+		_ = d.Ack(false)
+		return
+	}
+
 	var evt orderPlacedEvent
 	if err := json.Unmarshal(d.Body, &evt); err != nil {
 		slog.Warn("invalid order_placed payload", "err", err)
-		_ = d.Nack(false, false)
+		_ = d.Ack(false)
 		return
 	}
 
-	p, err := c.store.Get(ctx, evt.ProductID)
+	dup, err := c.store.Reserve(ctx, msgID, consumerName, evt.ProductID, evt.Quantity)
 	if err != nil {
-		slog.Warn("load product for order failed", "product_id", evt.ProductID, "order_id", evt.OrderID, "err", err)
-		_ = d.Nack(false, false)
+		if errors.Is(err, ErrInsufficientStock) || errors.Is(err, ErrNotFound) || errors.Is(err, ErrInvalidInput) {
+			slog.Warn("business rejection", "message_id", msgID, "order_id", evt.OrderID, "err", err)
+			_ = d.Ack(false)
+			return
+		}
+
+		// ErrConflict hoặc lỗi DB tạm thời -> requeue để thử lại
+		slog.Error("transient failure, requeuing", "message_id", msgID, "order_id", evt.OrderID, "err", err)
+		_ = d.Nack(false, true)
 		return
 	}
 
-	if err := p.Reserve(evt.Quantity); err != nil {
-		slog.Warn("reserve stock rejected", "product_id", evt.ProductID, "order_id", evt.OrderID, "err", err)
-		_ = d.Nack(false, false)
-		return
+	if dup {
+		slog.Info("duplicate message ignored", "message_id", msgID)
+	} else {
+		slog.Info("reserved stock for order", "message_id", msgID, "order_id", evt.OrderID, "product_id", evt.ProductID, "quantity", evt.Quantity)
 	}
-
-	if err := c.store.Update(ctx, p); err != nil {
-		slog.Error("save reserved stock failed", "product_id", evt.ProductID, "order_id", evt.OrderID, "err", err)
-		_ = d.Nack(false, false)
-		return
-	}
-
-	slog.Info("reserved stock for order", "order_id", evt.OrderID, "product_id", evt.ProductID, "quantity", evt.Quantity)
-	_ = d.Ack(false)
+	_ = d.Ack(false) // ack SAU khi commit DB
 }
