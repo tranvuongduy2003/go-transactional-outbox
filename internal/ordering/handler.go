@@ -9,7 +9,6 @@ import (
 	"strconv"
 
 	"github.com/shopspring/decimal"
-	"github.com/system-design/go-transactional-outbox/internal/platform/mq"
 	"github.com/system-design/go-transactional-outbox/internal/platform/scalar"
 )
 
@@ -25,11 +24,10 @@ type placeOrderRequest struct {
 
 type Handler struct {
 	store *Store
-	mq    *mq.Client
 }
 
-func NewHandler(store *Store, mqClient *mq.Client) *Handler {
-	return &Handler{store: store, mq: mqClient}
+func NewHandler(store *Store) *Handler {
+	return &Handler{store: store}
 }
 
 func (h *Handler) RegisterRoutes(mux *http.ServeMux) {

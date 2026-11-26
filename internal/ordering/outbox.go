@@ -1,6 +1,7 @@
 package ordering
 
 import (
+	"encoding/json"
 	"time"
 
 	"github.com/google/uuid"
@@ -32,4 +33,30 @@ type OrderCancelledEvent struct {
 	Quantity         int       `json:"quantity"`
 	AggregateVersion int64     `json:"aggregate_version"`
 	CancelledAt      time.Time `json:"cancelled_at"`
+}
+
+// mapToIntegrationEvent translates an internal domain event into an outbox integration event payload.
+func mapToIntegrationEvent(o *Order, evt DomainEvent) (msgType string, payload []byte, ok bool, err error) {
+	switch e := evt.(type) {
+	case OrderPlaced:
+		body, err := json.Marshal(OrderPlacedEvent{
+			OrderID:          o.ID,
+			ProductID:        o.ProductID,
+			Quantity:         o.Quantity,
+			AggregateVersion: o.Version,
+			PlacedAt:         e.PlacedAt,
+		})
+		return e.EventType(), body, true, err
+	case OrderCancelled:
+		body, err := json.Marshal(OrderCancelledEvent{
+			OrderID:          o.ID,
+			ProductID:        o.ProductID,
+			Quantity:         o.Quantity,
+			AggregateVersion: o.Version,
+			CancelledAt:      e.CancelledAt,
+		})
+		return e.EventType(), body, true, err
+	default:
+		return "", nil, false, nil
+	}
 }

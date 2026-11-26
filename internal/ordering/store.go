@@ -3,7 +3,6 @@ package ordering
 import (
 	"context"
 	"embed"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -74,20 +73,17 @@ func (s *Store) Create(ctx context.Context, o *Order) error {
 		return fmt.Errorf("insert order: %w", err)
 	}
 
-	if err := insertOutboxEvent(ctx, tx, "order.placed", OrderPlacedEvent{
-		OrderID:          o.ID,
-		ProductID:        o.ProductID,
-		Quantity:         o.Quantity,
-		AggregateVersion: o.Version,
-		PlacedAt:         o.CreatedAt,
-	}); err != nil {
+	inserted, err := s.insertOutboxEvents(ctx, tx, o)
+	if err != nil {
 		return err
 	}
 
 	if err := tx.Commit(ctx); err != nil {
 		return err
 	}
-	s.notifyOutbox()
+	if inserted {
+		s.notifyOutbox()
+	}
 	return nil
 }
 
@@ -124,20 +120,17 @@ func (s *Store) Cancel(ctx context.Context, orderID int64) (*Order, error) {
 		return nil, fmt.Errorf("update order %d: %w", o.ID, err)
 	}
 
-	if err := insertOutboxEvent(ctx, tx, "order.cancelled", OrderCancelledEvent{
-		OrderID:          o.ID,
-		ProductID:        o.ProductID,
-		Quantity:         o.Quantity,
-		AggregateVersion: o.Version,
-		CancelledAt:      *o.UpdatedAt,
-	}); err != nil {
+	inserted, err := s.insertOutboxEvents(ctx, tx, o)
+	if err != nil {
 		return nil, err
 	}
 
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
-	s.notifyOutbox()
+	if inserted {
+		s.notifyOutbox()
+	}
 	return o, nil
 }
 
@@ -147,22 +140,29 @@ func (s *Store) notifyOutbox() {
 	}
 }
 
-func insertOutboxEvent(ctx context.Context, tx pgx.Tx, eventType string, evt any) error {
-	msgID, err := uuid.NewV7()
-	if err != nil {
-		return fmt.Errorf("new outbox id: %w", err)
+func (s *Store) insertOutboxEvents(ctx context.Context, tx pgx.Tx, o *Order) (bool, error) {
+	var inserted bool
+	for _, evt := range o.PullEvents() {
+		msgType, payload, ok, err := mapToIntegrationEvent(o, evt)
+		if err != nil {
+			return false, fmt.Errorf("map %s: %w", evt.EventType(), err)
+		}
+		if !ok {
+			continue
+		}
+		msgID, err := uuid.NewV7()
+		if err != nil {
+			return false, fmt.Errorf("new outbox id: %w", err)
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO ordering.outbox_messages (id, type, payload, occurred_at)
+			VALUES ($1, $2, $3, $4)
+		`, msgID, msgType, payload, time.Now().UTC()); err != nil {
+			return false, fmt.Errorf("insert outbox message: %w", err)
+		}
+		inserted = true
 	}
-	body, err := json.Marshal(evt)
-	if err != nil {
-		return fmt.Errorf("marshal %s: %w", eventType, err)
-	}
-	if _, err := tx.Exec(ctx, `
-		INSERT INTO ordering.outbox_messages (id, type, payload, occurred_at)
-		VALUES ($1, $2, $3, $4)
-	`, msgID, eventType, body, time.Now().UTC()); err != nil {
-		return fmt.Errorf("insert outbox message: %w", err)
-	}
-	return nil
+	return inserted, nil
 }
 
 func scanOrder(row pgx.Row) (*Order, error) {

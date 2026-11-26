@@ -55,7 +55,7 @@ func main() {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
 	})
-	ordering.NewHandler(store, mqClient).RegisterRoutes(mux)
+	ordering.NewHandler(store).RegisterRoutes(mux)
 
 	var wg sync.WaitGroup
 	wg.Add(1)

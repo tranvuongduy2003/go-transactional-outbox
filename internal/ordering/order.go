@@ -15,6 +15,23 @@ var (
 	ErrOrderAlreadyCancelled = errors.New("order already cancelled")
 )
 
+// DomainEvent represents a state change recorded by an Order aggregate.
+type DomainEvent interface {
+	EventType() string
+}
+
+type OrderPlaced struct {
+	PlacedAt time.Time
+}
+
+func (OrderPlaced) EventType() string { return "order.placed" }
+
+type OrderCancelled struct {
+	CancelledAt time.Time
+}
+
+func (OrderCancelled) EventType() string { return "order.cancelled" }
+
 type Order struct {
 	ID           int64           `json:"id"`
 	CustomerName string          `json:"customer_name"`
@@ -26,6 +43,18 @@ type Order struct {
 	Version      int64           `json:"version"`
 	CreatedAt    time.Time       `json:"created_at"`
 	UpdatedAt    *time.Time      `json:"updated_at,omitempty"`
+	events       []DomainEvent
+}
+
+func (o *Order) record(e DomainEvent) {
+	o.events = append(o.events, e)
+}
+
+// PullEvents returns and clears all uncommitted domain events recorded on the order.
+func (o *Order) PullEvents() []DomainEvent {
+	evts := o.events
+	o.events = nil
+	return evts
 }
 
 func NewOrder(customerName string, productID int64, quantity int, unitPrice decimal.Decimal) (*Order, error) {
@@ -44,7 +73,7 @@ func NewOrder(customerName string, productID int64, quantity int, unitPrice deci
 	}
 
 	price := unitPrice.Round(2)
-	return &Order{
+	o := &Order{
 		CustomerName: name,
 		ProductID:    productID,
 		Quantity:     quantity,
@@ -53,7 +82,9 @@ func NewOrder(customerName string, productID int64, quantity int, unitPrice deci
 		Status:       "Pending",
 		Version:      1,
 		CreatedAt:    time.Now().UTC(),
-	}, nil
+	}
+	o.record(OrderPlaced{PlacedAt: o.CreatedAt})
+	return o, nil
 }
 
 // Cancel transitions the order to Cancelled and increments its aggregate version.
@@ -65,5 +96,6 @@ func (o *Order) Cancel() error {
 	o.Status = "Cancelled"
 	o.Version++
 	o.UpdatedAt = &now
+	o.record(OrderCancelled{CancelledAt: now})
 	return nil
 }
