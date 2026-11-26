@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/shopspring/decimal"
 	"github.com/system-design/go-transactional-outbox/internal/platform/db"
+	"github.com/system-design/go-transactional-outbox/internal/platform/telemetry"
 )
 
 //go:embed migrations/*.sql
@@ -141,6 +142,11 @@ func (s *Store) notifyOutbox() {
 }
 
 func (s *Store) insertOutboxEvents(ctx context.Context, tx pgx.Tx, o *Order) (bool, error) {
+	var traceParent *string
+	if tp := telemetry.TraceParentFromContext(ctx); tp != "" {
+		traceParent = &tp
+	}
+
 	var inserted bool
 	for _, evt := range o.PullEvents() {
 		msgType, payload, ok, err := mapToIntegrationEvent(o, evt)
@@ -155,9 +161,9 @@ func (s *Store) insertOutboxEvents(ctx context.Context, tx pgx.Tx, o *Order) (bo
 			return false, fmt.Errorf("new outbox id: %w", err)
 		}
 		if _, err := tx.Exec(ctx, `
-			INSERT INTO ordering.outbox_messages (id, type, payload, occurred_at)
-			VALUES ($1, $2, $3, $4)
-		`, msgID, msgType, payload, time.Now().UTC()); err != nil {
+			INSERT INTO ordering.outbox_messages (id, type, payload, occurred_at, trace_parent)
+			VALUES ($1, $2, $3, $4, $5)
+		`, msgID, msgType, payload, time.Now().UTC(), traceParent); err != nil {
 			return false, fmt.Errorf("insert outbox message: %w", err)
 		}
 		inserted = true

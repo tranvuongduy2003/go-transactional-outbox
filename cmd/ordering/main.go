@@ -14,6 +14,7 @@ import (
 	"github.com/system-design/go-transactional-outbox/internal/ordering"
 	"github.com/system-design/go-transactional-outbox/internal/platform/db"
 	"github.com/system-design/go-transactional-outbox/internal/platform/mq"
+	"github.com/system-design/go-transactional-outbox/internal/platform/telemetry"
 )
 
 func main() {
@@ -43,8 +44,11 @@ func main() {
 	}
 	defer func() { _ = mqClient.Close() }()
 
+	metrics := ordering.NewMetrics(pool)
 	relay := ordering.NewRelay(pool, mqClient)
+	relay.SetMetrics(metrics)
 	store.SetOutboxNotifier(relay.Notify)
+	cleaner := ordering.NewCleaner(pool, metrics)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -55,18 +59,23 @@ func main() {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
 	})
+	mux.HandleFunc("GET /metrics", metrics.Handler())
 	ordering.NewHandler(store).RegisterRoutes(mux)
 
 	var wg sync.WaitGroup
-	wg.Add(1)
+	wg.Add(2)
 	go func() {
 		defer wg.Done()
 		relay.Run(ctx)
 	}()
+	go func() {
+		defer wg.Done()
+		cleaner.Run(ctx)
+	}()
 
 	srv := &http.Server{
 		Addr:              ":" + port,
-		Handler:           mux,
+		Handler:           telemetry.HTTPMiddleware(mux),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 

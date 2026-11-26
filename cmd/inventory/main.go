@@ -7,12 +7,14 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/system-design/go-transactional-outbox/internal/inventory"
 	"github.com/system-design/go-transactional-outbox/internal/platform/db"
 	"github.com/system-design/go-transactional-outbox/internal/platform/mq"
+	"github.com/system-design/go-transactional-outbox/internal/platform/telemetry"
 )
 
 func main() {
@@ -42,7 +44,17 @@ func main() {
 	}
 	defer func() { _ = mqClient.Close() }()
 
-	go inventory.NewConsumer(mqClient, store).Run(ctx)
+	cleaner := inventory.NewCleaner(pool)
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		inventory.NewConsumer(mqClient, store).Run(ctx)
+	}()
+	go func() {
+		defer wg.Done()
+		cleaner.Run(ctx)
+	}()
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -57,7 +69,7 @@ func main() {
 
 	srv := &http.Server{
 		Addr:              ":" + port,
-		Handler:           mux,
+		Handler:           telemetry.HTTPMiddleware(mux),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 
@@ -73,6 +85,7 @@ func main() {
 		slog.Error("server failed", "err", err)
 		os.Exit(1)
 	}
+	wg.Wait()
 }
 
 func env(key, fallback string) string {

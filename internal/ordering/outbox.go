@@ -17,6 +17,7 @@ type OutboxMessage struct {
 	LastError     *string    `json:"last_error,omitempty"`
 	NextAttemptAt *time.Time `json:"next_attempt_at,omitempty"`
 	FailedAt      *time.Time `json:"failed_at,omitempty"`
+	TraceParent   *string    `json:"trace_parent,omitempty"`
 }
 
 type OrderPlacedEvent struct {

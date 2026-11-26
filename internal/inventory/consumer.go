@@ -10,6 +10,7 @@ import (
 	"github.com/google/uuid"
 	amqp "github.com/rabbitmq/amqp091-go"
 	"github.com/system-design/go-transactional-outbox/internal/platform/mq"
+	"github.com/system-design/go-transactional-outbox/internal/platform/telemetry"
 )
 
 const (
@@ -108,9 +109,11 @@ func (c *Consumer) consume(ctx context.Context) error {
 }
 
 func (c *Consumer) handle(ctx context.Context, d amqp.Delivery) {
+	ctx, tc := telemetry.ExtractAMQPHeaders(ctx, d.Headers)
+
 	msgID, err := uuid.Parse(d.MessageId)
 	if err != nil {
-		slog.Warn("invalid message ID", "err", err)
+		slog.Warn("invalid message ID", "trace_id", tc.TraceID, "err", err)
 		_ = d.Ack(false)
 		return
 	}
@@ -124,48 +127,48 @@ func (c *Consumer) handle(ctx context.Context, d amqp.Delivery) {
 	case "order.placed":
 		var evt OrderPlacedEvent
 		if err := json.Unmarshal(d.Body, &evt); err != nil {
-			slog.Warn("invalid order.placed payload", "message_id", msgID, "err", err)
+			slog.Warn("invalid order.placed payload", "trace_id", tc.TraceID, "message_id", msgID, "err", err)
 			_ = d.Ack(false)
 			return
 		}
 		res, err := c.store.HandleOrderPlaced(ctx, msgID, consumerName, evt)
-		c.finishDelivery(d, msgID, evt.OrderID, eventType, res, err)
+		c.finishDelivery(d, tc.TraceID, msgID, evt.OrderID, eventType, res, err)
 	case "order.cancelled":
 		var evt OrderCancelledEvent
 		if err := json.Unmarshal(d.Body, &evt); err != nil {
-			slog.Warn("invalid order.cancelled payload", "message_id", msgID, "err", err)
+			slog.Warn("invalid order.cancelled payload", "trace_id", tc.TraceID, "message_id", msgID, "err", err)
 			_ = d.Ack(false)
 			return
 		}
 		res, err := c.store.HandleOrderCancelled(ctx, msgID, consumerName, evt)
-		c.finishDelivery(d, msgID, evt.OrderID, eventType, res, err)
+		c.finishDelivery(d, tc.TraceID, msgID, evt.OrderID, eventType, res, err)
 	default:
-		slog.Warn("unknown event type, ignoring", "message_id", msgID, "event_type", eventType)
+		slog.Warn("unknown event type, ignoring", "trace_id", tc.TraceID, "message_id", msgID, "event_type", eventType)
 		_ = d.Ack(false)
 	}
 }
 
-func (c *Consumer) finishDelivery(d amqp.Delivery, msgID uuid.UUID, orderID int64, eventType string, res ProcessResult, err error) {
+func (c *Consumer) finishDelivery(d amqp.Delivery, traceID string, msgID uuid.UUID, orderID int64, eventType string, res ProcessResult, err error) {
 	if err != nil {
 		if errors.Is(err, ErrInsufficientStock) || errors.Is(err, ErrNotFound) || errors.Is(err, ErrInvalidInput) {
-			slog.Warn("business rejection", "message_id", msgID, "order_id", orderID, "event_type", eventType, "err", err)
+			slog.Warn("business rejection", "trace_id", traceID, "message_id", msgID, "order_id", orderID, "event_type", eventType, "err", err)
 			_ = d.Ack(false)
 			return
 		}
 
 		// ErrConflict hoặc lỗi DB tạm thời -> requeue để thử lại
-		slog.Error("transient failure, requeuing", "message_id", msgID, "order_id", orderID, "event_type", eventType, "err", err)
+		slog.Error("transient failure, requeuing", "trace_id", traceID, "message_id", msgID, "order_id", orderID, "event_type", eventType, "err", err)
 		_ = d.Nack(false, true)
 		return
 	}
 
 	switch {
 	case res.AlreadyProcessed:
-		slog.Info("duplicate message ignored", "message_id", msgID, "order_id", orderID, "event_type", eventType)
+		slog.Info("duplicate message ignored", "trace_id", traceID, "message_id", msgID, "order_id", orderID, "event_type", eventType)
 	case res.IgnoredOutOfOrder:
-		slog.Info("out-of-order or stale event ignored", "message_id", msgID, "order_id", orderID, "event_type", eventType)
+		slog.Info("out-of-order or stale event ignored", "trace_id", traceID, "message_id", msgID, "order_id", orderID, "event_type", eventType)
 	default:
-		slog.Info("processed order event", "message_id", msgID, "order_id", orderID, "event_type", eventType, "status", res.Status)
+		slog.Info("processed order event", "trace_id", traceID, "message_id", msgID, "order_id", orderID, "event_type", eventType, "status", res.Status)
 	}
 	_ = d.Ack(false) // ack SAU khi commit DB
 }

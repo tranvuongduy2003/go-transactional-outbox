@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	amqp "github.com/rabbitmq/amqp091-go"
 	"github.com/system-design/go-transactional-outbox/internal/platform/mq"
+	"github.com/system-design/go-transactional-outbox/internal/platform/telemetry"
 )
 
 const (
@@ -28,6 +29,7 @@ const (
 type Relay struct {
 	pool            *pgxpool.Pool
 	mq              *mq.Client
+	metrics         *Metrics
 	notify          chan struct{}
 	batchSize       int
 	minPollInterval time.Duration
@@ -43,6 +45,11 @@ func NewRelay(pool *pgxpool.Pool, mqClient *mq.Client) *Relay {
 		minPollInterval: defaultMinPollInterval,
 		maxPollInterval: defaultMaxPollInterval,
 	}
+}
+
+// SetMetrics attaches a Metrics collector to record published and failed counts.
+func (r *Relay) SetMetrics(m *Metrics) {
+	r.metrics = m
 }
 
 // Notify wakes the relay to poll immediately without blocking the caller.
@@ -164,7 +171,7 @@ func (r *Relay) processBatch(ctx context.Context) (int, error) {
 	defer tx.Rollback(ctx)
 
 	rows, err := tx.Query(ctx, `
-		SELECT id, type, payload, occurred_at, attempt_count
+		SELECT id, type, payload, occurred_at, attempt_count, trace_parent
 		FROM ordering.outbox_messages
 		WHERE processed_at IS NULL
 			AND failed_at IS NULL
@@ -179,7 +186,7 @@ func (r *Relay) processBatch(ctx context.Context) (int, error) {
 	var batch []OutboxMessage
 	for rows.Next() {
 		var m OutboxMessage
-		if err := rows.Scan(&m.ID, &m.Type, &m.Payload, &m.OccurredAt, &m.AttemptCount); err != nil {
+		if err := rows.Scan(&m.ID, &m.Type, &m.Payload, &m.OccurredAt, &m.AttemptCount, &m.TraceParent); err != nil {
 			rows.Close()
 			return 0, err
 		}
@@ -212,6 +219,9 @@ func (r *Relay) processBatch(ctx context.Context) (int, error) {
 				return 0, err
 			}
 
+			if r.metrics != nil {
+				r.metrics.IncFailed()
+			}
 			attempts := msg.AttemptCount + 1
 			if attempts >= maxAttempts {
 				slog.Error("outbox message moved to dead-letter", "message_id", msg.ID, "type", msg.Type, "attempts", attempts, "err", err)
@@ -242,6 +252,9 @@ func (r *Relay) processBatch(ctx context.Context) (int, error) {
 		); err != nil {
 			return 0, err
 		}
+		if r.metrics != nil {
+			r.metrics.IncPublished()
+		}
 	}
 
 	if err := tx.Commit(ctx); err != nil {
@@ -257,6 +270,13 @@ func publishConfirmed(ctx context.Context, ch *amqp.Channel, returns <-chan amqp
 	default:
 	}
 
+	pubCtx := ctx
+	if msg.TraceParent != nil {
+		if tc, ok := telemetry.ParseTraceparent(*msg.TraceParent); ok {
+			pubCtx = telemetry.ContextWithTrace(ctx, tc.NewChildSpan())
+		}
+	}
+
 	dc, err := ch.PublishWithDeferredConfirmWithContext(
 		ctx,
 		exchangeName,
@@ -264,6 +284,7 @@ func publishConfirmed(ctx context.Context, ch *amqp.Channel, returns <-chan amqp
 		true,     // mandatory: true -> trả về qua returns nếu không có queue nào bind
 		false,
 		amqp.Publishing{
+			Headers:      telemetry.InjectAMQPHeaders(pubCtx, nil),
 			MessageId:    msg.ID.String(),
 			Type:         msg.Type,
 			ContentType:  "application/json",
